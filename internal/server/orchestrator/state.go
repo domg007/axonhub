@@ -17,14 +17,14 @@ type PersistenceState struct {
 	modelSticky       *modelStickyRequest
 	modelStickyConfig *biz.ModelStickyConfigSnapshot
 
-	RequestService      *biz.RequestService
-	UsageLogService     *biz.UsageLogService
-	ChannelService      *biz.ChannelService
-	PromptProvider      PromptProvider
-	PromptProtecter     PromptProtecter
-	CandidateSelector   CandidateSelector
-	LoadBalancers       map[string]*LoadBalancer
-	RoutingPolicy       EffectiveRoutingPolicy
+	RequestService    *biz.RequestService
+	UsageLogService   *biz.UsageLogService
+	ChannelService    *biz.ChannelService
+	PromptProvider    PromptProvider
+	PromptProtecter   PromptProtecter
+	CandidateSelector CandidateSelector
+	LoadBalancers     map[string]*LoadBalancer
+	RoutingPolicy     EffectiveRoutingPolicy
 	// Settings is the system settings snapshot taken when the request started.
 	Settings *RequestSettings
 
@@ -108,6 +108,11 @@ type PersistenceState struct {
 
 	// PassThroughApplied records whether the inbound request body was substituted during pass-through.
 	PassThroughApplied bool
+
+	// SkipRequestBodyPassThrough is set when a channel transform option rewrote the
+	// outbound request messages (e.g. historical image pruning), preventing raw body
+	// pass-through from restoring the unpruned inbound payload.
+	SkipRequestBodyPassThrough bool
 
 	// PluginOverloaded is set when an onAttempt hook cannot borrow a runtime.
 	// HasMoreChannels returns false while it is set, so the pipeline does not switch channels.

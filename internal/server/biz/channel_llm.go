@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/looplj/axonhub/internal/contexts"
 	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/log"
@@ -34,9 +33,12 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/fireworks"
 	"github.com/looplj/axonhub/llm/transformer/gemini"
 	geminioai "github.com/looplj/axonhub/llm/transformer/gemini/openai"
+	"github.com/looplj/axonhub/llm/transformer/interactions"
 	"github.com/looplj/axonhub/llm/transformer/jina"
 	"github.com/looplj/axonhub/llm/transformer/longcat"
 	"github.com/looplj/axonhub/llm/transformer/minimax"
+	"github.com/looplj/axonhub/llm/transformer/mistral"
+	mistralvibe "github.com/looplj/axonhub/llm/transformer/mistral/vibe"
 	"github.com/looplj/axonhub/llm/transformer/modelscope"
 	"github.com/looplj/axonhub/llm/transformer/moonshot"
 	"github.com/looplj/axonhub/llm/transformer/nanogpt"
@@ -134,7 +136,7 @@ func buildChannel(c *ent.Channel, httpClient *httpclient.HttpClient) *Channel {
 	// Precompute disabled key set for O(1) lookup
 	disabledKeySet := make(map[string]struct{}, len(c.DisabledAPIKeys))
 	for _, dk := range c.DisabledAPIKeys {
-		if dk.Key != "" {
+		if dk.Key != "" && !dk.IsExpired() {
 			disabledKeySet[dk.Key] = struct{}{}
 		}
 	}
@@ -144,6 +146,9 @@ func buildChannel(c *ent.Channel, httpClient *httpclient.HttpClient) *Channel {
 		HTTPClient:           httpClient,
 		cachedDisabledKeySet: disabledKeySet,
 		cachedEnabledAPIKeys: c.Credentials.GetEnabledAPIKeys(c.DisabledAPIKeys),
+	}
+	if c.Type == channel.TypeGeminiVertex {
+		ch.cachedEnabledAPIKeys = c.Credentials.GetEnabledCredentialRefs(c.DisabledAPIKeys)
 	}
 
 	// Precompute other caches
@@ -177,13 +182,16 @@ func getAPIKeyProvider(ch *Channel) (auth.APIKeyProvider, error) {
 	}
 
 	enabled := ch.cachedEnabledAPIKeys
+	if len(enabled) == 0 {
+		return nil, fmt.Errorf("no enabled api key configured for channel %s", ch.Name)
+	}
 
 	// Keep the configured policy active whenever the channel holds more than one
 	// key, even if only one is selectable right now. Falling back to a static
 	// provider drops the fixed cursor and the success counter, so traffic snaps
 	// back to a re-enabled key and round_robin_success loses the successes
 	// reported while the channel was down to one key.
-	if len(enabled) > 1 || len(ch.Credentials.APIKeys) > 1 {
+	if len(enabled) > 1 || len(ch.Credentials.GetAllCredentialRefs()) > 1 {
 		return NewChannelAPIKeyContextProvider(newMultiKeyProvider(ch)), nil
 	}
 
@@ -243,6 +251,7 @@ func (svc *ChannelService) buildChannelWithOutbounds(c *ent.Channel, apiKeyOverr
 		}
 
 		if (c.Type == channel.TypeXai && ep.APIFormat == ch.Outbound.APIFormat().String() || c.Type != channel.TypeXai) &&
+			(c.Type != channel.TypeMistralStudio || !isResponsesEndpoint(ep.APIFormat)) &&
 			(c.Type != channel.TypeCodex || !isNativeImageFormat(ep.APIFormat)) &&
 			(c.Type != channel.TypeCodex || !isResponsesEndpoint(ep.APIFormat) || ep.APIFormat == ch.Outbound.APIFormat().String()) {
 			outbounds[ep.APIFormat] = ch.Outbound
@@ -257,6 +266,10 @@ func (svc *ChannelService) buildChannelWithOutbounds(c *ent.Channel, apiKeyOverr
 	}
 
 	for i, ep := range userEndpoints {
+		// Realtime owns a bidirectional session and must never instantiate an HTTP transformer.
+		if ep.APIFormat == llm.APIFormatQwenRealtimeWebSocket.String() || ep.APIFormat == llm.APIFormatOpenAIRealtimeWebSocket.String() {
+			continue
+		}
 		if ep.APIFormat == "" {
 			continue
 		}
@@ -443,6 +456,10 @@ func (svc *ChannelService) buildNonDefaultEndpointOutbound(
 	ch *Channel,
 	ep objects.ChannelEndpoint,
 ) (transformer.Outbound, error) {
+	if c.Type == channel.TypeGeminiVertex && len(c.Credentials.VertexServiceAccounts) > 0 &&
+		ep.APIFormat != llm.APIFormatGeminiContents.String() && ep.APIFormat != llm.APIFormatGeminiEmbedding.String() && ep.APIFormat != llm.APIFormatGeminiInteractions.String() {
+		return nil, errors.New("Vertex service accounts require Gemini endpoints")
+	}
 	// Codex and image endpoints authenticate with the channel's own token
 	// provider. Only the generic transformers below ask for an API key, and
 	// they must fail closed when the channel does not have one.
@@ -487,6 +504,24 @@ func (svc *ChannelService) buildNonDefaultEndpointOutbound(
 				})
 			})
 		}
+		if c.Type == channel.TypeMistralStudio {
+			return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+				return mistral.NewOutboundTransformerWithConfig(&mistral.Config{
+					BaseURL:        baseURL,
+					EndpointPath:   ep.Path,
+					APIKeyProvider: provider,
+				})
+			})
+		}
+		if c.Type == channel.TypeMistralVibe {
+			return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+				return mistralvibe.NewOutboundTransformerWithConfig(&mistralvibe.Config{
+					BaseURL:        baseURL,
+					EndpointPath:   ep.Path,
+					APIKeyProvider: provider,
+				})
+			})
+		}
 
 		// Empty paths on existing custom endpoints historically used the generic
 		// OpenAI transformer, which appends /v1. There is no persisted flag that
@@ -524,6 +559,26 @@ func (svc *ChannelService) buildNonDefaultEndpointOutbound(
 		if (c.Type == channel.TypeCodex || c.Type == channel.TypeFenno) &&
 			(ep.APIFormat == llm.APIFormatOpenAIResponse.String() || ep.APIFormat == llm.APIFormatOpenAIResponseWebSocket.String()) {
 			return svc.buildCodexOutbound(c, ch, baseURL, transport, "", ch.HTTPClient, ep.Path)
+		}
+		if c.Type == channel.TypeMistralStudio && ep.APIFormat == llm.APIFormatOpenAIResponse.String() {
+			return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+				return mistral.NewResponsesOutboundTransformerWithConfig(&responses.Config{
+					BaseURL:        baseURL,
+					APIKeyProvider: provider,
+					EndpointPath:   ep.Path,
+					Transport:      transport,
+				})
+			})
+		}
+		if c.Type == channel.TypeMistralVibe && ep.APIFormat == llm.APIFormatOpenAIResponse.String() {
+			return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+				return mistralvibe.NewResponsesOutboundTransformerWithConfig(&responses.Config{
+					BaseURL:        baseURL,
+					APIKeyProvider: provider,
+					EndpointPath:   ep.Path,
+					Transport:      transport,
+				})
+			})
 		}
 
 		return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
@@ -573,6 +628,37 @@ func (svc *ChannelService) buildNonDefaultEndpointOutbound(
 				})
 			})
 		}
+		if c.Type == channel.TypeMistralStudio && isMistralSupportedNonChatFormat(ep.APIFormat) {
+			return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+				return mistral.NewOutboundTransformerWithConfig(&mistral.Config{
+					BaseURL:        baseURL,
+					EndpointPath:   ep.Path,
+					APIKeyProvider: provider,
+				})
+			})
+		}
+		if c.Type == channel.TypeMistralVibe {
+			switch ep.APIFormat {
+			case llm.APIFormatOpenAIEmbedding.String(),
+				llm.APIFormatOpenAIModeration.String(),
+				llm.APIFormatOpenAISpeech.String():
+				return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+					return mistralvibe.NewOutboundTransformerWithConfig(&mistralvibe.Config{
+						BaseURL:        baseURL,
+						EndpointPath:   ep.Path,
+						APIKeyProvider: provider,
+					})
+				})
+			case llm.APIFormatOpenAITranscription.String():
+				return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+					return mistral.NewOutboundTransformerWithConfig(&mistral.Config{
+						BaseURL:        baseURL,
+						EndpointPath:   ep.Path,
+						APIKeyProvider: provider,
+					})
+				})
+			}
+		}
 
 		return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
 			return openai.NewOutboundTransformerWithConfig(&openai.Config{
@@ -619,24 +705,37 @@ func (svc *ChannelService) buildNonDefaultEndpointOutbound(
 				EndpointPath:   ep.Path,
 			})
 		})
+	case llm.APIFormatGeminiInteractions.String():
+		if c.Type == channel.TypeGeminiVertex {
+			return newVertexInteractionsOutbound(ch, baseURL, ep.Path)
+		}
+		return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
+			return interactions.NewOutboundTransformerWithConfig(interactions.Config{
+				BaseURL: baseURL, APIKeyProvider: provider, EndpointPath: ep.Path,
+			})
+		})
 	case llm.APIFormatGeminiContents.String():
+		if c.Type == channel.TypeGeminiVertex {
+			return newVertexOutbound(ch, baseURL, ep.Path)
+		}
 		return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
 			return gemini.NewOutboundTransformerWithConfig(gemini.Config{
-				BaseURL:         baseURL,
-				APIKeyProvider:  provider,
-				EndpointPath:    ep.Path,
-				PlatformType:    ch.platformTypeForGeminiEndpoint(),
-				BaseURLProvider: vertexEndpointBaseURLProvider(c, ch, baseURL),
+				BaseURL:        baseURL,
+				APIKeyProvider: provider,
+				EndpointPath:   ep.Path,
+				PlatformType:   ch.platformTypeForGeminiEndpoint(),
 			})
 		})
 	case llm.APIFormatGeminiEmbedding.String():
+		if c.Type == channel.TypeGeminiVertex {
+			return newVertexOutbound(ch, baseURL, ep.Path)
+		}
 		return withAPIKey(func(provider auth.APIKeyProvider) (transformer.Outbound, error) {
 			return gemini.NewOutboundTransformerWithConfig(gemini.Config{
-				BaseURL:         baseURL,
-				APIKeyProvider:  provider,
-				EndpointPath:    ep.Path,
-				PlatformType:    ch.platformTypeForGeminiEndpoint(),
-				BaseURLProvider: vertexEndpointBaseURLProvider(c, ch, baseURL),
+				BaseURL:        baseURL,
+				APIKeyProvider: provider,
+				EndpointPath:   ep.Path,
+				PlatformType:   ch.platformTypeForGeminiEndpoint(),
 			})
 		})
 	case llm.APIFormatJinaRerank.String(), llm.APIFormatJinaEmbedding.String():
@@ -723,6 +822,18 @@ func newProviderChatOutbound(
 	}
 }
 
+func isMistralSupportedNonChatFormat(apiFormat string) bool {
+	switch apiFormat {
+	case llm.APIFormatOpenAIEmbedding.String(),
+		llm.APIFormatOpenAIModeration.String(),
+		llm.APIFormatOpenAISpeech.String(),
+		llm.APIFormatOpenAITranscription.String():
+		return true
+	default:
+		return false
+	}
+}
+
 func providerChatEndpointUsesFamilyVersion(channelType channel.Type, baseURL string) bool {
 	if channelType == channel.TypeXiaomi || channelType == channel.TypeXiaomiAnthropic {
 		// Xiaomi uses v1, so the family and generic transformers have the same
@@ -775,6 +886,17 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 
 	//nolint:exhaustive // Checked.
 	switch c.Type {
+	case channel.TypeGeminiVertex:
+		if err := ValidateVertexAPIKeys(c.Type, c.Credentials); err != nil {
+			return nil, err
+		}
+		if overrideAPIKey != "" {
+			if !slices.Contains(c.Credentials.GetAllCredentialRefs(), overrideAPIKey) {
+				return nil, errors.New("specified Vertex credential is not configured")
+			}
+		} else if len(c.Credentials.GetEnabledCredentialRefs(c.DisabledAPIKeys)) == 0 {
+			return nil, errors.New("no enabled Vertex credential configured")
+		}
 	case channel.TypeCodex, channel.TypeClaudecode:
 		if !c.Credentials.IsOAuth() && len(enabledKeys) == 0 {
 			return nil, fmt.Errorf("missing credentials: oauth or api key required for channel %s", c.Name)
@@ -869,6 +991,38 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 			return nil, err
 		}
 		transformer, err := cline.NewOutboundTransformerWithConfig(&cline.Config{
+			BaseURL:        c.BaseURL,
+			APIKeyProvider: apiKeyProvider,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)
+		}
+
+		ch.Outbound = transformer
+
+		return ch, nil
+	case channel.TypeMistralStudio:
+		apiKeyProvider, err := getAPIKeyProvider(ch)
+		if err != nil {
+			return nil, err
+		}
+		transformer, err := mistral.NewOutboundTransformerWithConfig(&mistral.Config{
+			BaseURL:        c.BaseURL,
+			APIKeyProvider: apiKeyProvider,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)
+		}
+
+		ch.Outbound = transformer
+
+		return ch, nil
+	case channel.TypeMistralVibe:
+		apiKeyProvider, err := getAPIKeyProvider(ch)
+		if err != nil {
+			return nil, err
+		}
+		transformer, err := mistralvibe.NewOutboundTransformerWithConfig(&mistralvibe.Config{
 			BaseURL:        c.BaseURL,
 			APIKeyProvider: apiKeyProvider,
 		})
@@ -1599,25 +1753,7 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 
 		return ch, nil
 	case channel.TypeGeminiVertex:
-		var baseURLProvider func(context.Context) string
-		if len(c.Credentials.VertexAPIKeys) > 0 {
-			if err := ValidateVertexAPIKeys(c.Type, c.Credentials); err != nil {
-				return nil, fmt.Errorf("channel %s: %w", c.Name, err)
-			}
-
-			baseURLProvider = vertexBaseURLProvider(c)
-		}
-
-		apiKeyProvider, err := getAPIKeyProvider(ch)
-		if err != nil {
-			return nil, err
-		}
-		transformer, err := gemini.NewOutboundTransformerWithConfig(gemini.Config{
-			BaseURL:         c.BaseURL,
-			APIKeyProvider:  apiKeyProvider,
-			BaseURLProvider: baseURLProvider,
-			PlatformType:    gemini.PlatformVertex,
-		})
+		transformer, err := newVertexOutbound(ch, c.BaseURL, "")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create outbound transformer: %w", err)
 		}
@@ -1658,10 +1794,21 @@ func (svc *ChannelService) buildChannelWithTransformer(c *ent.Channel, apiKeyOve
 
 		return ch, nil
 	case channel.TypeAntigravity:
-		transformer, err := antigravity.NewTransformer(
-			antigravity.Config{BaseURL: c.BaseURL, APIKey: c.Credentials.APIKey},
+		opts := []antigravity.Option{
 			antigravity.WithHTTPClient(httpClient),
 			antigravity.WithOnTokenRefreshed(svc.onTokenRefreshed(c)),
+		}
+		if saved := c.Credentials.OAuth; saved != nil &&
+			(saved.AccessToken != "" || !saved.ExpiresAt.IsZero() || saved.RefreshToken != "") {
+			refreshToken, _, _ := strings.Cut(strings.TrimSpace(c.Credentials.APIKey), "|")
+			if refreshToken == "" || saved.RefreshToken == "" || saved.RefreshToken == refreshToken {
+				opts = append(opts, antigravity.WithOAuthCredentials(saved))
+			}
+		}
+
+		transformer, err := antigravity.NewTransformer(
+			antigravity.Config{BaseURL: c.BaseURL, APIKey: c.Credentials.APIKey},
+			opts...,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create antigravity outbound transformer: %w", err)
@@ -1752,6 +1899,9 @@ func validVertexResourceSegment(value string) bool {
 // runtime looks a key up to find its project and region, so two entries sharing
 // a key would always resolve to whichever comes first.
 func ValidateVertexAPIKeys(channelType channel.Type, credentials objects.ChannelCredentials) error {
+	if err := validateVertexServiceAccounts(channelType, credentials); err != nil {
+		return err
+	}
 	if len(credentials.VertexAPIKeys) == 0 {
 		return nil
 	}
@@ -1808,51 +1958,10 @@ func vertexServiceBaseURL(baseURL string) string {
 		trimmed = trimmed[:idx]
 	}
 
-	return strings.TrimSuffix(trimmed, "/v1")
-}
-
-// vertexEndpointBaseURLProvider is the override counterpart of
-// vertexBaseURLProvider. A user-configured Gemini endpoint replaces the primary
-// transformer, so it must rebuild the per-key resource root as well; otherwise a
-// saved endpoint silently falls back to the binding-less project root URL, and the
-// custom host is replaced by the channel Base URL.
-// Non-Vertex Gemini endpoints keep their configured Base URL and return nil.
-func vertexEndpointBaseURLProvider(c *ent.Channel, ch *Channel, resolvedBaseURL string) func(context.Context) string {
-	if c.Type != channel.TypeGeminiVertex && ch.platformTypeForGeminiEndpoint() != gemini.PlatformVertex {
-		return nil
+	for _, version := range []string{"/v1beta1", "/v1beta", "/v1"} {
+		trimmed = strings.TrimSuffix(trimmed, version)
 	}
-
-	if len(c.Credentials.VertexAPIKeys) == 0 {
-		return nil
-	}
-
-	return vertexBaseURLProviderWithBaseURL(resolvedBaseURL, c)
-}
-
-// vertexBaseURLProviderWithBaseURL resolves the Vertex resource root for the API key
-// the outbound pipeline selected for this request. Each key carries its own project and
-// region, so the URL can only be built once that selection is known. The base URL is
-// passed in because a custom Gemini endpoint supplies its own host and must keep it.
-func vertexBaseURLProviderWithBaseURL(baseURL string, c *ent.Channel) func(context.Context) string {
-	return func(ctx context.Context) string {
-		apiKey, ok := contexts.GetChannelAPIKey(ctx)
-		if !ok {
-			return ""
-		}
-
-		credential, ok := c.Credentials.VertexAPIKey(apiKey)
-		if !ok {
-			return ""
-		}
-
-		return fmt.Sprintf("%s/v1/projects/%s/locations/%s", vertexServiceBaseURL(baseURL), strings.TrimSpace(credential.ProjectID), strings.TrimSpace(credential.Region))
-	}
-}
-
-// vertexBaseURLProvider binds vertexBaseURLProviderWithBaseURL to the channel's own
-// Base URL, which is what the primary gemini_vertex outbound uses.
-func vertexBaseURLProvider(c *ent.Channel) func(context.Context) string {
-	return vertexBaseURLProviderWithBaseURL(c.BaseURL, c)
+	return trimmed
 }
 
 func isOAuthJSON(s string) bool {

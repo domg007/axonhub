@@ -2,6 +2,7 @@ package biz
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,10 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/looplj/axonhub/internal/authz"
+	"github.com/looplj/axonhub/internal/ent"
 	"github.com/looplj/axonhub/internal/ent/channel"
 	"github.com/looplj/axonhub/internal/ent/enttest"
 	"github.com/looplj/axonhub/internal/objects"
 	"github.com/looplj/axonhub/llm/httpclient"
+	mistralvibe "github.com/looplj/axonhub/llm/transformer/mistral/vibe"
 	"github.com/looplj/axonhub/llm/transformer/xai/subscription"
 )
 
@@ -429,6 +432,12 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			expectedURL: "https://generativelanguage.googleapis.com/v1beta/models",
 		},
 		{
+			name:        "Gemini with version override marker",
+			channelType: channel.TypeGemini,
+			baseURL:     "https://gateway.example.com/api/google/#",
+			expectedURL: "https://gateway.example.com/api/google/models",
+		},
+		{
 			name:        "OpenAI with /v1 suffix",
 			channelType: channel.TypeOpenai,
 			baseURL:     "https://api.openai.com/v1",
@@ -457,6 +466,12 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			channelType: channel.TypeOpenai,
 			baseURL:     "ws://api.example.com/v1",
 			expectedURL: "http://api.example.com/v1/models",
+		},
+		{
+			name:        "Bailian realtime WebSocket host",
+			channelType: channel.TypeBailian,
+			baseURL:     "wss://workspace.cn-beijing.maas.aliyuncs.com",
+			expectedURL: "https://workspace.cn-beijing.maas.aliyuncs.com/v1/models",
 		},
 		{
 			name:        "Deepseek",
@@ -554,6 +569,24 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			baseURL:     "https://api.commandcode.ai/provider/v1/",
 			expectedURL: "https://api.commandcode.ai/provider/v1/models",
 		},
+		{
+			name:        "Mistral Studio with /v1 suffix",
+			channelType: channel.TypeMistralStudio,
+			baseURL:     "https://api.mistral.ai/v1",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
+		{
+			name:        "Mistral Studio without /v1 suffix",
+			channelType: channel.TypeMistralStudio,
+			baseURL:     "https://api.mistral.ai",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
+		{
+			name:        "Mistral Vibe with /v1 suffix",
+			channelType: channel.TypeMistralVibe,
+			baseURL:     "https://api.mistral.ai/v1",
+			expectedURL: "https://api.mistral.ai/v1/models",
+		},
 	}
 
 	for _, tt := range tests {
@@ -605,6 +638,37 @@ func TestPrepareModelsEndpointHeaders(t *testing.T) {
 			t.Errorf("Expected no Anthropic-Version header for Anthropic-like channels, got %q", headers.Get("Anthropic-Version"))
 		}
 	})
+
+	t.Run("Mistral Vibe sets Vibe CLI User-Agent header", func(t *testing.T) {
+		_, headers := fetcher.prepareModelsEndpoint(channel.TypeMistralVibe, "https://api.mistral.ai/v1")
+		assert.Equal(t, mistralvibe.DefaultUserAgent, headers.Get("User-Agent"))
+	})
+
+	t.Run("Mistral Studio does not set Vibe CLI User-Agent header", func(t *testing.T) {
+		_, headers := fetcher.prepareModelsEndpoint(channel.TypeMistralStudio, "https://api.mistral.ai/v1")
+		assert.Empty(t, headers.Get("User-Agent"))
+	})
+}
+
+func TestFetchModelsMistralVibeUserAgent(t *testing.T) {
+	var gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"mistral-vibe-cli-latest"}]}`))
+	}))
+	defer srv.Close()
+
+	fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(srv.Client()), nil)
+	res, err := fetcher.FetchModels(t.Context(), FetchModelsInput{
+		ChannelType: string(channel.TypeMistralVibe),
+		BaseURL:     srv.URL + "/v1",
+		APIKey:      lo.ToPtr("sk-vibe-test"),
+	})
+	require.NoError(t, err)
+	require.Nil(t, res.Error)
+	require.Equal(t, mistralvibe.DefaultUserAgent, gotUA)
+	require.Equal(t, []ModelIdentify{{ID: "mistral-vibe-cli-latest"}}, res.Models)
 }
 
 func TestPrepareModelsEndpointWithVertexBinding(t *testing.T) {
@@ -768,6 +832,90 @@ func TestFetchModelsWithChannelIDUsesStoredCredentialsOnlyForStoredEndpoint(t *t
 	if len(result.Models) != 1 || result.Models[0].ID != "stored-model" {
 		t.Fatalf("unexpected models: %#v", result.Models)
 	}
+}
+
+func TestFetchModelsWithSavedOpenAIRealtimeEndpoint(t *testing.T) {
+	ctx := authz.WithSystemBypass(t.Context(), "test")
+	db := enttest.NewEntClient(t, "sqlite3", "file:fetch_models_saved_realtime?mode=memory&_fk=0")
+	defer db.Close()
+
+	for _, tc := range []struct {
+		name, saved, requested string
+		allowed                bool
+	}{
+		{"exact match", "wss://realtime.example.test:8443/v1/", "https://realtime.example.test:8443", true},
+		{"explicit default", "wss://api.openai.com", "https://api.openai.com", true},
+		{"implicit default", "", "https://api.openai.com", false},
+		{"different host", "wss://realtime.example.test", "https://other.example.test", false},
+		{"different port", "wss://realtime.example.test:8443", "https://realtime.example.test", false},
+		{"international hostname", "wss://例子.com/v1", "https://xn--fsqu00a.com", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch, err := db.Channel.Create().
+				SetName(tc.name).
+				SetType(channel.TypeOpenai).
+				SetBaseURL("https://ordinary.example.test/v1").
+				SetCredentials(objects.ChannelCredentials{APIKey: "stored-test-key"}).
+				SetSupportedModels([]string{"test-model"}).
+				SetDefaultTestModel("test-model").
+				SetSettings(&objects.ChannelSettings{Realtime: &objects.ChannelRealtimeConfig{
+					Enabled: true, Protocol: "openai/realtime-ws", BaseURL: tc.saved, Path: "/v1/realtime",
+				}}).
+				Save(ctx)
+			require.NoError(t, err)
+
+			var requests []*http.Request
+			client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"test-model"}]}`)),
+				}, nil
+			})}
+			fetcher := NewModelFetcher(httpclient.NewHttpClientWithClient(client), &ChannelService{AbstractService: &AbstractService{db: db}})
+			result, err := fetcher.FetchModels(ctx, FetchModelsInput{
+				ChannelType: ch.Type.String(), BaseURL: tc.requested, ChannelID: &ch.ID,
+			})
+			require.NoError(t, err)
+			if !tc.allowed {
+				require.Empty(t, requests)
+				require.NotNil(t, result.Error)
+				require.Contains(t, *result.Error, "API key is required")
+				return
+			}
+			require.Nil(t, result.Error)
+			require.Len(t, requests, 1)
+			require.Equal(t, tc.requested+"/v1/models", requests[0].URL.String())
+			require.Equal(t, "Bearer stored-test-key", requests[0].Header.Get("Authorization"))
+			require.Equal(t, []ModelIdentify{{ID: "test-model"}}, result.Models)
+		})
+	}
+}
+
+func TestFetchModelsInputMatchesSavedOpenAIRealtime(t *testing.T) {
+	cfg := &objects.ChannelRealtimeConfig{
+		Enabled: true, Protocol: "openai/realtime-ws", BaseURL: "wss://Proxy.Example.test:443/v1/", Path: "/v1/realtime",
+	}
+	ch := &ent.Channel{
+		Type: channel.TypeOpenai, BaseURL: "https://api.openai.com/v1",
+		Settings: &objects.ChannelSettings{Realtime: cfg},
+	}
+	input := FetchModelsInput{ChannelType: "openai", BaseURL: "https://proxy.example.test"}
+	require.True(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	for _, address := range []string{"http://proxy.example.test", "https://other.example.test", "https://proxy.example.test:8443", "https://proxy.example.test/custom"} {
+		changed := input
+		changed.BaseURL = address
+		require.False(t, fetchModelsInputMatchesOpenAIRealtime(changed, ch), address)
+	}
+	cfg.Enabled = false
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	cfg.Enabled = true
+	cfg.Path = "/invalid"
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
+	cfg.Path = "/v1/realtime"
+	ch.Type = channel.TypeBailian
+	input.ChannelType = ch.Type.String()
+	require.False(t, fetchModelsInputMatchesOpenAIRealtime(input, ch))
 }
 
 func TestFetchModelsClineWithChannelIDUsesStoredProxyWithoutCredentials(t *testing.T) {

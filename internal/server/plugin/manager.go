@@ -166,7 +166,6 @@ type Manager struct {
 	countersClosed bool
 	redis          redis.UniversalClient
 	memCounters    *memoryCounters
-	writes         *pluginWriteLimiter
 	channels       *biz.ChannelService
 	webhooks       *biz.WebhookNotifier
 	dispatcher     *eventDispatcher
@@ -178,6 +177,7 @@ type Manager struct {
 	// outboundTransport, when set, handles ctx.fetch and the page fetch route.
 	// Nil uses http.DefaultTransport. Redirects are never followed.
 	outboundTransport http.RoundTripper
+	graphqlExecutor   atomic.Pointer[GraphQLExecutor]
 
 	// callNow is the clock for the circuit breaker. Nil means time.Now.
 	// Tests in this package may set it. It is not the KV clock.
@@ -276,7 +276,6 @@ func newManager(params ManagerParams, cfg managerConfig) (*Manager, error) {
 		builtins:        map[string]Builtin{},
 		cacheMode:       cacheMode,
 		execs:           map[int]*pluginExec{},
-		writes:          newPluginWriteLimiter(),
 		channels:        params.Channels,
 		webhooks:        params.Webhooks,
 		sqlSlots:        make(chan struct{}, pluginSQLConcurrency),

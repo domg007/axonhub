@@ -48,6 +48,9 @@ type ChatRequest struct {
 	Stream   *bool                  `json:"stream,omitempty"`
 	Options  *Options               `json:"options,omitempty"`
 	Tools    []ollamaToolDefinition `json:"tools,omitempty"`
+	// Format is either the string "json" or a JSON schema object.
+	Format json.RawMessage `json:"format,omitempty"`
+	Think  *bool           `json:"think,omitempty"`
 }
 
 type ChatMessage struct {
@@ -190,6 +193,13 @@ func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.
 	}
 
 	ollamaReq.Options = t.buildOptions(llmReq)
+	ollamaReq.Format = buildFormat(llmReq.ResponseFormat)
+
+	// Thinking models default to think=true, so "none" has to be sent explicitly. Named
+	// levels are left out: bool-only models such as qwen3 reject them with a 400.
+	if llmReq.ReasoningEffort == llm.ReasoningEffortNone {
+		ollamaReq.Think = new(bool)
+	}
 
 	body, err := json.Marshal(ollamaReq)
 	if err != nil {
@@ -333,12 +343,17 @@ func (t *OutboundTransformer) buildOptions(llmReq *llm.Request) *Options {
 		opts.PresencePenalty = llmReq.PresencePenalty
 	}
 
-	if llmReq.MaxTokens != nil {
+	maxTokens := llmReq.MaxTokens
+	if maxTokens == nil {
+		maxTokens = llmReq.MaxCompletionTokens
+	}
+
+	if maxTokens != nil {
 		if opts == nil {
 			opts = &Options{}
 		}
 
-		numPredict := int(*llmReq.MaxTokens)
+		numPredict := int(*maxTokens)
 		opts.NumPredict = &numPredict
 	}
 
@@ -360,6 +375,29 @@ func (t *OutboundTransformer) buildOptions(llmReq *llm.Request) *Options {
 	}
 
 	return opts
+}
+
+func buildFormat(rf *llm.ResponseFormat) json.RawMessage {
+	if rf == nil {
+		return nil
+	}
+
+	switch rf.Type {
+	case "json_object":
+		return json.RawMessage(`"json"`)
+	case "json_schema":
+		var wrapper struct {
+			Schema json.RawMessage `json:"schema"`
+		}
+		if len(rf.JSONSchema) > 0 && json.Unmarshal(rf.JSONSchema, &wrapper) == nil && len(wrapper.Schema) > 0 && string(wrapper.Schema) != "null" {
+			return wrapper.Schema
+		}
+
+		// No usable schema: still ask for JSON rather than free text.
+		return json.RawMessage(`"json"`)
+	default:
+		return nil
+	}
 }
 
 func decodeChatResponse(data []byte) (*ChatResponse, error) {
